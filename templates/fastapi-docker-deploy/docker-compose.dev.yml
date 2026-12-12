@@ -1,0 +1,38 @@
+# 개발 서버(미니 PC)용: 개발 DB + 코드 핫 리로드
+# 실행: make dev-up   (내부적으로 docker compose --env-file .env.dev -f docker-compose.dev.yml ...)
+name: myapp-dev
+
+services:
+  app:
+    build:
+      context: .
+      args:
+        INSTALL_DEV: "true"          # pytest 등 개발 의존성 포함
+    env_file: [.env.dev]
+    # 호스트 파일 소유자와 맞춰서 alembic revision 등으로 생성한 파일 권한 문제 방지
+    user: "${DEV_UID:-1000}:${DEV_GID:-1000}"
+    ports:
+      # 기본은 로컬 전용. 폰에서 미리보기하려면 .env.dev 의 APP_BIND 를 Tailscale IP 로 변경
+      - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8000}:8000"
+    volumes:
+      - .:/app                       # 소스 수정 즉시 반영
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16-alpine
+    env_file: [.env.dev]
+    ports:
+      - "127.0.0.1:5433:5432"        # 호스트 로컬에서만 접속 (DBeaver 등), 외부 차단
+    volumes:
+      - dev_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  dev_pgdata:

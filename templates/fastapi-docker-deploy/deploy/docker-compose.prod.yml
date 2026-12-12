@@ -1,0 +1,44 @@
+# 운영 서버용: GHCR 에서 검증된 이미지만 실행 (소스 빌드 X)
+# IMAGE_NAME / IMAGE_TAG 는 deploy.sh 가 만드는 .image.env 로 주입됩니다.
+#   docker compose --env-file .image.env -f docker-compose.prod.yml ps
+name: myapp-prod
+
+services:
+  app:
+    image: ${IMAGE_NAME:?IMAGE_NAME is required}:${IMAGE_TAG:?IMAGE_TAG is required}
+    restart: unless-stopped
+    env_file: [.env.prod]
+    ports:
+      - "127.0.0.1:${APP_PORT:-8000}:8000"   # 앞단 Nginx/Caddy 리버스 프록시로만 노출
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks: [frontend, backend]
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    env_file: [.env.prod]
+    # ports 의도적으로 없음: 호스트/외부에서 운영 DB 직접 접속 불가
+    volumes:
+      - prod_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [backend]
+
+volumes:
+  prod_pgdata:
+
+networks:
+  frontend:
+  backend:
+    internal: true    # DB 는 인터넷 송수신 불가, app 컨테이너만 접근

@@ -1,0 +1,13 @@
+.git
+.github
+.claude
+.env
+.env.*
+!.env.*.example
+.image.env*
+backups/
+deploy/
+**/__pycache__
+*.pyc
+.pytest_cache
+.venv
