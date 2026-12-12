@@ -1,6 +1,6 @@
 # 개발 서버(미니 PC)용: 개발 DB + 코드 핫 리로드
 # 실행: make dev-up   (내부적으로 docker compose --env-file .env.dev -f docker-compose.dev.yml ...)
-name: myapp-dev
+name: ${PROJECT_NAME:?PROJECT_NAME is required (.env.dev)}-dev
 
 services:
   app:
@@ -11,6 +11,8 @@ services:
     env_file: [.env.dev]
     # 호스트 파일 소유자와 맞춰서 alembic revision 등으로 생성한 파일 권한 문제 방지
     user: "${DEV_UID:-1000}:${DEV_GID:-1000}"
+    environment:
+      HOME: /tmp                     # UID 1000 은 이미지에 계정이 없어 HOME=/ (쓰기 불가) 이 됨 → 캐시 쓰는 도구 대비
     ports:
       # 기본은 로컬 전용. 폰에서 미리보기하려면 .env.dev 의 APP_BIND 를 Tailscale IP 로 변경
       - "${APP_BIND:-127.0.0.1}:${APP_PORT:-8000}:8000"
@@ -25,9 +27,10 @@ services:
     image: postgres:16-alpine
     env_file: [.env.dev]
     ports:
-      - "127.0.0.1:5433:5432"        # 호스트 로컬에서만 접속 (DBeaver 등), 외부 차단
+      - "127.0.0.1:${DB_PORT:-5433}:5432"   # 호스트 로컬에서만 접속 (DBeaver 등), 외부 차단
     volumes:
       - dev_pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro   # 최초 생성 시 <DB>_test 테스트 전용 DB 생성
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 3s

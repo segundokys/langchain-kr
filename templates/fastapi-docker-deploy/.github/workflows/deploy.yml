@@ -12,6 +12,11 @@ on:
 permissions:
   contents: read
 
+# 공급망 보안: 운영 SSH 키를 다루는 서드파티 액션(appleboy/*)은 커밋 SHA 로 고정 권장
+#   예) uses: appleboy/ssh-action@<40자리 커밋 SHA>  # v1.x.y
+#   SHA 확인: git ls-remote https://github.com/appleboy/ssh-action refs/tags/<태그>
+#   고정 후에는 .github/dependabot.yml 이 새 버전을 PR 로 제안합니다.
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -43,6 +48,11 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt -r requirements-dev.txt
 
+      - name: Single Alembic head (병렬 브랜치 마이그레이션 충돌 검사)
+        run: |
+          heads=$(alembic heads | wc -l)
+          [ "$heads" -eq 1 ] || { alembic heads; echo "::error::Alembic head 가 ${heads}개입니다. alembic merge 필요"; exit 1; }
+
       - name: Migrations (upgrade → downgrade → upgrade)
         run: |
           alembic upgrade head
@@ -59,6 +69,19 @@ jobs:
     permissions:
       contents: read
       packages: write
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: smoke_user
+          POSTGRES_PASSWORD: smoke_password
+          POSTGRES_DB: smoke_db
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U smoke_user -d smoke_db"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     outputs:
       image_name: ${{ steps.meta.outputs.image_name }}
     steps:
@@ -70,13 +93,41 @@ jobs:
 
       - uses: docker/setup-buildx-action@v3
 
+      - name: Build image (local, not pushed yet)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          build-args: |
+            APP_VERSION=${{ github.sha }}
+          tags: smoke/app:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # 소스가 아니라 "실제로 배포될 이미지"가 마이그레이션·기동·/health 를 통과하는지 확인
+      - name: Smoke test built image
+        env:
+          DATABASE_URL: postgresql+psycopg://smoke_user:smoke_password@127.0.0.1:5432/smoke_db
+          IMAGE: smoke/app:${{ github.sha }}
+        run: |
+          docker run --rm --network host -e DATABASE_URL "$IMAGE" alembic upgrade head
+          docker run -d --name smoke --network host -e DATABASE_URL -e APP_ENV=smoke "$IMAGE"
+          ok=0
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health | grep -q "\"${{ github.sha }}\""; then ok=1; break; fi
+            sleep 2
+          done
+          docker logs smoke
+          [ "$ok" = 1 ] || { echo "::error::빌드된 이미지 smoke test 실패"; exit 1; }
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@v6
+      - name: Push image (same build, from cache)
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: true
@@ -86,12 +137,12 @@ jobs:
             ${{ steps.meta.outputs.image_name }}:${{ github.sha }}
             ${{ steps.meta.outputs.image_name }}:latest
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
   deploy:
     needs: build-and-push
     runs-on: ubuntu-latest
     # Settings → Environments → production 에서 Required reviewers 를 켜면 수동 승인 후 배포
+    # (비공개 저장소에서 이 기능은 GitHub 요금제에 따라 제공되지 않을 수 있음 → 가이드 8-2 참고)
     environment: production
     concurrency:
       group: deploy-production
@@ -116,7 +167,8 @@ jobs:
           username: ${{ secrets.PROD_USER }}
           key: ${{ secrets.PROD_SSH_KEY }}
           port: ${{ secrets.PROD_SSH_PORT || 22 }}
-          source: deploy/docker-compose.prod.yml,deploy/deploy.sh,deploy/rollback.sh
+          fingerprint: ${{ secrets.PROD_SSH_FINGERPRINT }}   # 호스트 키 검증 (MITM 방지)
+          source: deploy/docker-compose.prod.yml,deploy/deploy.sh,deploy/rollback.sh,deploy/lib.sh,deploy/db-roles.sql
           target: ${{ secrets.PROD_APP_DIR }}
           strip_components: 1
 
@@ -133,6 +185,9 @@ jobs:
           username: ${{ secrets.PROD_USER }}
           key: ${{ secrets.PROD_SSH_KEY }}
           port: ${{ secrets.PROD_SSH_PORT || 22 }}
+          fingerprint: ${{ secrets.PROD_SSH_FINGERPRINT }}
           envs: IMAGE_NAME,IMAGE_TAG,GHCR_USER,GHCR_TOKEN,PROD_APP_DIR
           command_timeout: 15m
-          script: bash "$PROD_APP_DIR/deploy.sh" "$IMAGE_NAME" "$IMAGE_TAG"
+          script: |
+            chmod 700 "$PROD_APP_DIR/deploy.sh" "$PROD_APP_DIR/rollback.sh"
+            bash "$PROD_APP_DIR/deploy.sh" "$IMAGE_NAME" "$IMAGE_TAG"

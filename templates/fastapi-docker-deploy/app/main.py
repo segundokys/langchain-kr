@@ -12,8 +12,15 @@ class ItemIn(BaseModel):
     name: str
 
 
+@app.get("/health/live")
+def health_live():
+    """프로세스 생존 여부만 (DB 확인 없음)."""
+    return {"status": "alive"}
+
+
 @app.get("/health")
 def health():
+    """요청 처리 가능 여부(DB 연결) + 실행 중인 버전. 배포 스크립트가 버전 일치를 확인."""
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))

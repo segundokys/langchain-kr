@@ -1,0 +1,9 @@
+# 고정(pin)한 Actions 커밋 SHA 와 pip 의존성을 주간 PR 로 갱신
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: pip
+    directory: /
+    schedule: { interval: weekly }
