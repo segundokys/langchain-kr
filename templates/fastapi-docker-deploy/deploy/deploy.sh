@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 운영 서버에서 실행 (GitHub Actions 가 SSH 로 호출)
+# 운영 서버에서 실행 (보통 deployer.sh 가 호출. 레지스트리 이미지로 직접 호출도 가능)
 #   ./deploy.sh <image_name> <image_tag>
 # 순서: 잠금 → DB 기동 → 역할/권한 보장 → DB 백업 → pull → 마이그레이션(migrator 계정)
 #       → 앱 교체 → /health 버전 확인 → 실패 시 이전 이미지로 자동 롤백
@@ -82,8 +82,12 @@ backup_db "$NEW_ENV" "$BACKUP" || { log "백업 실패 → 배포 중단 (운영
 log "    백업: $BACKUP ($(du -h "$BACKUP" | cut -f1))"
 
 set_state "pull" "$NEW_TAG"
-log "4/7 이미지 pull: $NEW_IMAGE_NAME:$NEW_TAG"
-compose "$NEW_ENV" pull app || { log "pull 실패 → 배포 중단 (운영 변경 없음)"; exit 1; }
+if docker image inspect "$NEW_IMAGE_NAME:$NEW_TAG" >/dev/null 2>&1; then
+  log "4/7 이미지: 로컬 빌드본 사용 ($NEW_IMAGE_NAME:${NEW_TAG:0:7})"
+else
+  log "4/7 이미지 pull: $NEW_IMAGE_NAME:$NEW_TAG"
+  compose "$NEW_ENV" pull app || { log "pull 실패 → 배포 중단 (운영 변경 없음)"; exit 1; }
+fi
 
 set_state "migrate" "$NEW_TAG"
 log "5/7 마이그레이션 (migrator 계정, alembic upgrade head)"
@@ -107,10 +111,11 @@ mv "$NEW_ENV" "$CUR_ENV"
 set_state "done" "$NEW_TAG"
 
 # 정리: 백업은 최근 N개 + N일 이내만 유지 / 이미지는 최근 KEEP_IMAGES 개 유지
-ls -1t backups/db_*.sql.gz | tail -n +"$((KEEP_BACKUPS + 1))" | xargs -r rm --
+# (정리 단계 실패가 배포 실패로 보고되지 않도록 || true)
+ls -1t backups/db_*.sql.gz | tail -n +"$((KEEP_BACKUPS + 1))" | xargs -r rm -- || true
 find backups -name 'db_*.sql.gz' -mtime +"$KEEP_BACKUP_DAYS" -delete
 docker images "$NEW_IMAGE_NAME" --format '{{.Tag}}' \
-  | grep -vxF -e "$NEW_TAG" -e "${PREV_TAG:-__none__}" -e latest -e '<none>' \
+  | { grep -vxF -e "$NEW_TAG" -e "${PREV_TAG:-__none__}" -e latest -e '<none>' || true; } \
   | tail -n +"$((KEEP_IMAGES - 1))" \
   | while read -r old; do docker rmi "$NEW_IMAGE_NAME:$old" >/dev/null 2>&1 || true; done
 docker image prune -f >/dev/null

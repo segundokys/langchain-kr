@@ -1,15 +1,16 @@
-# Claude Code 원격 바이브 코딩 개발 환경 가이드 (v1.1)
+# Claude Code 원격 바이브 코딩 개발 환경 가이드 (v1.2)
 
 > 미니 PC 개발 서버, 개발·테스트 DB 격리, main 머지 시 운영 서버 자동 배포
 >
-> 기준 스택은 FastAPI + Alembic + PostgreSQL 16 + Docker Compose + GitHub Actions(GHCR)입니다.
+> 기준 스택은 FastAPI + Alembic + PostgreSQL 16 + Docker Compose + GitHub Actions입니다.
+> **GitHub Free 플랜의 비공개 저장소** 기준이며, 운영 배포는 Pull 방식입니다.
 > 템플릿 소스는 `templates/fastapi-docker-deploy/`에 있습니다. 문서 끝의 12장 부록에 전체를 수록했습니다.
 
 ---
 
 ## 목차
 
-0. [v1.1 변경 사항](#0-v11-변경-사항)
+0. [변경 사항 (v1.2 / v1.1)](#0-변경-사항-v12--v11)
 1. [목표와 핵심 원칙](#1-목표와-핵심-원칙)
 2. [전체 아키텍처](#2-전체-아키텍처)
 3. [미니 PC 개발 서버 구성](#3-미니-pc-개발-서버-구성)
@@ -25,7 +26,50 @@
 
 ---
 
-## 0. v1.1 변경 사항
+## 0. 변경 사항 (v1.2 / v1.1)
+
+### 0-A. v1.2: GitHub Free 플랜 + 비공개 저장소 대응
+
+**왜 바꿨나요?** Free 플랜의 비공개 저장소에서는 아래 기능을 쓸 수 없습니다.
+
+| 기능 | Free + 비공개 | v1.1에서의 역할 |
+|---|---|---|
+| Environment / Environment secrets | ❌ (Pro 이상) | 운영 SSH 키를 main 배포 job에만 노출 |
+| Branch protection / Rulesets | ❌ (Pro 이상) | main에 직접 push 금지, PR 필수 |
+| Required reviewers | ❌ (Enterprise) | 배포 승인 |
+
+이 상태에서 운영 SSH 키를 **Repository secret**에 넣으면, **어느 브랜치의 워크플로든 그 키를 읽을 수 있습니다.** Claude가 push한 브랜치도 마찬가지입니다. 배포 계정은 docker 그룹이므로, 결국 운영 서버의 root 권한이 노출되는 것과 같습니다.
+
+**해결: Pull 배포 (`deploy/deployer.sh`)**
+- GitHub에는 **운영 비밀값을 하나도 두지 않습니다.** CI는 테스트와 이미지 smoke test만 하고 secrets를 쓰지 않습니다.
+- 운영 서버의 systemd 타이머가 1분마다 다음을 확인합니다.
+  1. `refs/heads/main`의 새 커밋이 있는지
+  2. 그 커밋에 대한 CI(push 이벤트)가 성공했는지 (GitHub API로 확인)
+  3. 조건을 만족하면 **서버가 그 커밋을 직접 빌드**하고 `deploy.sh`로 배포
+- 이미지 레지스트리(GHCR)가 필요 없습니다. 그래서 레지스트리 토큰이나 PAT를 다룰 필요도 없고, 다른 브랜치가 이미지 태그를 덮어써서 위조하는 문제도 없습니다.
+- 서버에는 이 저장소 하나에 대한 **읽기 전용 fine-grained PAT**만 둡니다.
+- **승인 모드:** `DEPLOY_APPROVAL=manual`로 두면 사람이 운영 서버에서 `./deployer.sh approve latest`를 실행해야 배포됩니다. Claude가 닿을 수 없는 승인 단계라서, 없어진 branch protection을 대신하는 확실한 관문이 됩니다.
+
+**v1.2 테스트 결과** (로컬 bare repo와 가짜 GitHub API로 재현)
+
+| 시나리오 | 결과 |
+|---|---|
+| CI가 아직 성공하지 않은 커밋 | 배포하지 않고 대기 |
+| CI 성공 | 서버에서 빌드 후 배포, `/health` 버전 일치 |
+| main이 아닌 브랜치의 커밋 (CI 성공으로 표시) | 배포하지 않음 |
+| 고장난 커밋 | 이전 버전으로 자동 롤백. 실패 기록을 남기고 재시도하지 않음 |
+| manual 모드 | 승인 전에는 대기, `approve latest` 후 배포 |
+| `rollback.sh` 실행 | 자동 배포가 일시정지되어 main을 곧바로 다시 배포하지 않음 |
+| 저장소의 `deploy/` 파일 변경 | 배포할 때 서버의 스크립트가 자동 갱신됨 (`deployer.sh` 자신은 수동 갱신) |
+| 토큰 | 프로세스 인자에 노출되지 않음 (askpass, 헤더 파일 사용) |
+
+**v1.2에서 고친 버그:** 첫 배포처럼 정리할 과거 이미지가 하나도 없으면, 배포는 성공했는데도 `deploy.sh`가 실패로 종료했습니다(`grep` 결과 없음 + `pipefail`). 정리 단계에는 `|| true`를 붙였습니다.
+
+**추가된 것:** `templates/new-project.sh`. 폰에서 새 프로젝트를 만들 때 쓰는 스크립트입니다(3-7).
+
+### 0-B. v1.1
+
+> v1.1의 SSH/GHCR Push 배포 관련 항목(fingerprint, 임시 DOCKER_CONFIG, Environment)은 v1.2에서 Pull 배포로 대체되었습니다. 나머지(DB 계정 분리, 복원, 잠금, 테스트 DB 등)는 그대로 유효합니다.
 
 외부 검토 의견 두 건을 반영했습니다. 모든 항목은 Docker로 실제 시나리오를 재현해서 확인했습니다.
 
@@ -69,7 +113,7 @@
 | # | 원칙 | 설명 |
 |---|---|---|
 | 1 | **코드 실행은 미니 PC에서** | 폰과 노트북은 리모컨 역할만 합니다. 어느 기기로 접속해도 같은 환경과 같은 세션입니다. |
-| 2 | **Git이 유일한 진실** | Claude는 브랜치에서 작업하고 PR까지만 만듭니다. 운영 반영은 사람이 PR을 머지할 때만 일어납니다. |
+| 2 | **Git이 유일한 진실** | Claude는 브랜치에서 작업하고 PR까지만 만듭니다. 운영에는 main의 CI 통과 커밋만 반영됩니다. Free 플랜은 main 보호를 강제할 수 없으므로, **사람의 승인은 운영 서버의 manual 모드로 강제**합니다(8-3). |
 | 3 | **DB 환경과 계정 분리** | 개발, 테스트, 운영 DB를 분리합니다. 운영 DB에서도 관리자, 마이그레이션, 앱 계정을 나눕니다. |
 | 4 | **안전은 인프라로 강제** | `CLAUDE.md`와 deny 규칙은 보조 장치입니다. 실제 보호는 비밀값 분리, DB 권한, OS와 Docker 권한, branch protection이 담당합니다. |
 
@@ -93,14 +137,14 @@
                                  ▼
 ┌──────────────────────────── GitHub ─────────────────────────────────────┐
 │  PR        → test: alembic heads 검사, up/down/up, pytest                │
-│  main 머지 → test → build(이미지) → smoke test(이미지 실기동) → GHCR push  │
-│            → deploy (environment: production)                            │
-│  운영 비밀값: Environment Secrets (SSH 키 + 호스트 fingerprint)            │
-└────────────────────────────────┬────────────────────────────────────────┘
-                                 │ scp(deploy/*) + ssh(deploy.sh) · fingerprint 검증
-                                 ▼
+│  main push → test → image-smoke (이미지 빌드·실기동 검증, push 안 함)       │
+│  운영 비밀값: 없음 (Free 플랜 비공개 저장소는 secrets 를 브랜치별로 못 막음)│
+└────────────────────────────────▲────────────────────────────────────────┘
+                                 │ 운영 서버가 1분마다 조회 (읽기 전용 PAT, outbound 만)
+                                 │ main 새 커밋? → 그 SHA 의 CI 성공? → (manual 이면 승인?)
 ┌──────────────────────────── 운영 서버 ──────────────────────────────────┐
-│  deploy.sh (flock): DB 기동 → 역할 보장 → 백업 → pull → migrate          │
+│  deployer.sh (systemd timer): git fetch → 서버에서 docker build          │
+│  deploy.sh (flock): DB 기동 → 역할 보장 → 백업 → migrate                  │
 │                     → 앱 교체 → /health 버전 확인 → 실패 시 자동 롤백      │
 │  app     : 127.0.0.1:APP_PORT (Caddy/Nginx 뒤)  ← .env.app (DML 계정)     │
 │  migrate : 배포 때만 실행                       ← .env.migrate (DDL 계정)  │
@@ -194,6 +238,46 @@ git worktree add ../chatbot-vacation -b feature/vacation
 
 여러 세션이 동시에 마이그레이션을 만들면 Alembic head가 갈라질 수 있습니다. CI가 head 개수를 검사하므로 갈라지면 `alembic merge heads`로 합칩니다.
 
+### 3-7. 폰에서 새 프로젝트 시작하기 (런처 세션)
+
+Remote Control 세션은 **이미 있는 폴더**에서만 열 수 있습니다. 그래서 폰만으로는 새 폴더를 만들기 어렵습니다. 해결 방법은 `~/projects` 폴더에 **항상 켜 두는 "런처" 세션**을 하나 두는 것입니다.
+
+```bash
+# 1회 설치 (미니 PC, claude-worker 계정)
+mkdir -p ~/bin ~/templates ~/projects
+cp -r templates/fastapi-docker-deploy ~/templates/
+install -m 755 templates/new-project.sh ~/bin/new-project      # ~/bin 이 PATH 에 있어야 함
+
+# 런처 세션: ~/projects 에서 상시 실행
+tmux new -d -s launcher -c ~/projects 'claude remote-control'
+```
+
+**폰에서 사용:** Claude 앱에서 launcher 세션을 열고 "새 프로젝트 chatbot 만들어줘"라고 말합니다. Claude가 `new-project chatbot --start`를 실행합니다.
+
+| 단계 | 하는 일 |
+|---|---|
+| 폴더와 템플릿 | `~/projects/chatbot` 생성, 템플릿 복사, `git init`, 첫 커밋 |
+| `.env.dev` | `PROJECT_NAME`, **다른 프로젝트와 겹치지 않는** `APP_PORT`/`DB_PORT`(8101~, 15431~), 랜덤 DB 비밀번호 |
+| `--start` | tmux 세션 `chatbot`에서 `claude remote-control` 실행. Claude 앱 세션 목록을 새로고침하면 새 세션이 보임 |
+
+**`~/projects/CLAUDE.md` (런처 세션 규칙 예시)**
+
+```markdown
+# 프로젝트 런처
+- 이 폴더는 프로젝트 생성/관리 전용. 여기서 코드를 작성하지 않는다.
+- 새 프로젝트: `new-project <이름> --start` (이름: 소문자·숫자·하이픈)
+- 템플릿 없이 빈 폴더: `new-project <이름> --no-template --start`
+- 실행 중 세션 확인: `tmux ls` / 세션 종료는 사용자 확인 후에만
+- 다른 프로젝트 폴더의 파일을 수정하거나 삭제하지 않는다.
+```
+
+런처 세션의 `.claude/settings.json`에서 `"allow": ["Bash(new-project:*)", "Bash(tmux ls:*)"]`를 허용하면, 확인 창 없이 바로 실행됩니다.
+
+**참고**
+- 새 폴더에서 처음 실행할 때 Claude Code가 "이 폴더를 신뢰하나요?" 같은 확인 화면을 띄우면, 앱 목록에 세션이 나타나지 않을 수 있습니다. 그럴 때는 SSH(Termius 등)로 `tmux attach -t chatbot`에 붙어 한 번 확인하세요. 설치한 Claude Code 버전에 따라 동작이 다를 수 있습니다.
+- code-server를 쓴다면 터미널에서 `new-project chatbot`을 실행하는 것도 방법입니다. 폰의 SSH 앱에 이 명령을 **스니펫**으로 저장해 두면 한 번 탭으로 실행할 수 있습니다.
+- GitHub 저장소는 Free 플랜으로 비공개로 만든 뒤, 스크립트가 출력하는 `git remote add …` 명령으로 연결합니다.
+
 ---
 
 ## 4. DB 환경 및 계정 분리
@@ -242,41 +326,43 @@ INTEGRATION_DATABASE_URL=postgresql+psycopg://claude_ro:...@devdb.internal:5432/
 ## 5. 배포 파이프라인
 
 ```text
-feature ──PR──▶ [test] ─머지─▶ main ─▶ [test] → [build → smoke test → push] → [deploy]
-
-운영 서버 deploy.sh  (flock 으로 배포/롤백 동시 실행 방지, 단계는 .deploy-state 에 기록)
-  1. DB 기동 확인
-  2. 역할/권한 보장 (db-roles.sql)
-  3. pg_dump 백업  backups/db_<시각>_from-<이전SHA>_to-<새SHA>.sql.gz  (600 권한)
-  4. 이미지 pull   (임시 DOCKER_CONFIG 로 로그인)
-  5. migrate 컨테이너: alembic upgrade head  (migrator 계정)
-  6. app 교체
-  7. /health 응답의 version == 새 SHA 인지 확인
-  → 성공: .image.env 갱신, 오래된 백업(14개/30일 초과)과 이미지(최근 5개 외) 정리
+feature ──PR──▶ [test] ─머지─▶ main ─▶ [test] → [image-smoke]        (GitHub: 비밀값 없음)
+                                                     ▲
+운영 서버 deployer.sh (systemd timer, 1분)            │ API 로 성공 여부만 조회
+  0. main 최신 SHA fetch → 운영 중 버전과 같으면 종료
+  1. 실패 기록이 있는 SHA 면 종료 (재시도 안 함)
+  2. 그 SHA 의 ci.yml(push) 성공 확인 ─────────────────┘   아니면 "CI 대기"
+  3. DEPLOY_APPROVAL=manual 이면 approvals/<sha> 확인       아니면 "승인 대기" 알림
+  4. 그 커밋의 deploy/ 파일로 서버 스크립트 갱신
+  5. git archive <sha> | docker build  (local/<project>:<sha>)
+  6. deploy.sh (flock, .deploy-state 에 단계 기록)
+     1) DB 기동  2) 역할/권한 보장  3) 백업(600)  4) 로컬 이미지 확인
+     5) migrate(migrator 계정)  6) 앱 교체  7) /health version == SHA
+     → 실패: 이전 이미지로 자동 롤백, SHA 를 .deploy-failed 에 기록
 ```
+
+**왜 같은 SHA의 CI 결과를 믿을 수 있나요?** 워크플로 정의 파일은 커밋 안에 들어 있습니다. 그래서 같은 SHA로 실행된 CI는 그 커밋(main)의 워크플로 정의 그대로 실행된 것입니다. 다른 브랜치에서 워크플로를 고쳐도 SHA가 달라지므로, 그 결과가 main 커밋의 결과로 섞이지 않습니다.
 
 ### 5-1. 실패 단계별 동작
 
 | 실패 지점 | 운영 상태 | 자동 처리 |
 |---|---|---|
-| 1~4 (DB, 역할, 백업, pull) | 변경 없음 | 배포 중단 |
-| 5 마이그레이션 | 앱은 이전 버전. Alembic은 PostgreSQL에서 트랜잭션으로 실행되므로 보통 자동 취소 | 배포 중단, 롤백 명령 안내 |
-| 6 컨테이너 교체 | 새 스키마 적용 상태 | **이전 이미지로 자동 롤백** |
-| 7 헬스체크 | 새 스키마 적용 상태 | **이전 이미지로 자동 롤백** |
-| 최초 배포 실패 | 이전 버전 없음 | 중단, 로그 확인 |
-| 배포 도중 재부팅 | `restart: unless-stopped`로 마지막 컨테이너가 다시 뜸 | 다음 배포 때 `.deploy-state` 미완료 경고 |
+| CI 미완료 또는 실패 | 변경 없음 | 대기 (알림 1회) |
+| 서버 빌드 실패 | 변경 없음 | 실패 기록, 알림 |
+| deploy.sh 1~4 (DB, 역할, 백업, 이미지) | 변경 없음 | 배포 중단 |
+| 5 마이그레이션 | 앱은 이전 버전 (Alembic은 트랜잭션으로 보통 자동 취소) | 중단, 롤백 명령 안내 |
+| 6 컨테이너 교체, 7 헬스체크 | 새 스키마 적용 상태 | **이전 이미지로 자동 롤백** |
+| 배포 도중 재부팅 | `restart: unless-stopped`로 마지막 컨테이너가 다시 뜸 | 다음 실행 때 `.deploy-state` 미완료 경고 |
 
-자동 롤백은 **앱만** 되돌립니다. 이전 앱이 새 스키마에서도 동작하려면 마이그레이션을 하위 호환되게 작성해야 합니다(10장).
+자동 롤백은 **앱만** 되돌립니다. 마이그레이션은 하위 호환되게 작성하세요(10장).
 
 ### 5-2. Compose 변수 우선순위 주의
 
-Compose는 변수를 치환할 때 **셸 환경변수를 `--env-file`보다 우선**합니다. 그래서 `deploy/lib.sh`의 `compose()` 래퍼는 항상 `env -u IMAGE_NAME -u IMAGE_TAG -u APP_PORT -u PROJECT_NAME`로 이 변수들을 지운 뒤 호출합니다. 서버에서 compose를 직접 실행할 때도 같은 방식을 쓰세요.
+Compose는 변수를 치환할 때 **셸 환경변수를 `--env-file`보다 우선**합니다. 그래서 `deploy/lib.sh`의 `compose()` 래퍼는 항상 `env -u IMAGE_NAME -u IMAGE_TAG -u APP_PORT -u PROJECT_NAME`로 이 변수들을 지운 뒤 호출합니다. 서버에서 직접 실행할 때도 같은 방식을 쓰세요.
 
 ```bash
 env -u IMAGE_TAG -u IMAGE_NAME docker compose --env-file .image.env -f docker-compose.prod.yml ps
 ```
-
----
 
 ## 6. Claude Code 안전장치
 
@@ -284,11 +370,11 @@ env -u IMAGE_TAG -u IMAGE_NAME docker compose --env-file .image.env -f docker-co
 |---|---|---|
 | 1 | 운영 비밀값과 운영 SSH 키가 미니 PC에 **없음** | 운영 접근 자체 |
 | 2 | 운영 DB 계정 분리 (app = DML만) | 앱 버그나 취약점으로 인한 DDL, 권한 상승 |
-| 3 | GitHub branch protection (+ CODEOWNERS) | main 직접 push, 테스트 없는 머지 |
-| 4 | `environment: production` 보호 규칙 | 승인 없는 운영 배포 (요금제 제약은 8-3 참고) |
+| 3 | **GitHub에 운영 비밀값 없음** (Pull 배포) | 브랜치 워크플로가 운영 키를 탈취하는 일 |
+| 4 | `DEPLOY_APPROVAL=manual` (운영 서버에서 사람이 승인) | Claude가 main에 올린 커밋이 승인 없이 배포되는 일. Free 플랜에는 branch protection이 없으므로, 실사용자가 있는 서비스라면 manual 권장 |
 | 5 | OS 계정 분리, rootless Docker | 호스트 장악 |
 | 6 | `tests/conftest.py` | 테스트가 잘못된 DB에 붙는 사고 |
-| 7 | `.claude/settings.json` | main/force push, ssh/scp, `.env.prod` 읽기 차단. CI·배포·권한 파일 수정은 확인 요청 (실수 방지용) |
+| 7 | `.claude/settings.json` | main/force push, `gh pr merge`, ssh/scp, `.env.prod` 읽기 차단. CI·배포·권한 파일 수정은 확인 요청 (실수 방지용) |
 | 8 | `CLAUDE.md` | 작업 규칙 안내 (강제력 없음) |
 
 **`CLAUDE.md` 예시 (프로젝트 루트)**
@@ -314,14 +400,17 @@ env -u IMAGE_TAG -u IMAGE_NAME docker compose --env-file .image.env -f docker-co
 ```text
 .
 ├── .github/
-│   ├── workflows/deploy.yml       # CI/CD
+│   ├── workflows/ci.yml           # 테스트 + 이미지 smoke test (비밀값 없음)
 │   └── dependabot.yml             # Actions/pip 업데이트 PR
 ├── .claude/settings.json          # Claude Code 권한 규칙
 ├── docker-compose.dev.yml         # 개발: 핫 리로드 + 개발/테스트 DB
-├── deploy/                        # ← 이 폴더만 운영 서버로 복사됨
-│   ├── docker-compose.prod.yml    # app / migrate / db, 비밀값 파일 3개 분리
-│   ├── deploy.sh  rollback.sh  lib.sh
-│   ├── db-roles.sql               # admin / migrator / app 역할·권한
+├── deploy/                        # ← 운영 서버 PROD_APP_DIR 에 놓이는 파일
+│   ├── deployer.sh                # Pull 배포기 (최초 1회 수동 설치, 이후 수동 갱신)
+│   ├── git-askpass.sh             # 토큰을 인자에 노출하지 않는 git 인증
+│   ├── .deployer.env.example      # 저장소, 승인 모드, 알림, 빌드 옵션
+│   ├── systemd/                   # *.service / *.timer
+│   ├── docker-compose.prod.yml    # app / migrate / db (배포 때 커밋에서 자동 갱신)
+│   ├── deploy.sh  rollback.sh  lib.sh  db-roles.sql   (배포 때 자동 갱신)
 │   └── .env.prod.example          # .env.db / .env.migrate / .env.app 작성 예시
 ├── db/init/01-create-test-db.sh   # 개발 Postgres 최초 생성 시 <DB>_test 생성
 ├── db/seed.sql
@@ -357,55 +446,62 @@ v1.0 템플릿으로 이미 개발 DB를 만들었다면, 테스트 DB를 생성
 | `Dockerfile` | 런타임과 빌드 방식 |
 | `docker-compose.prod.yml`의 `migrate.command` | `npx prisma migrate deploy`, `python manage.py migrate` 등 |
 | `/health` | 응답에 `APP_VERSION` 포함 (예: `{"status":"ok","version":"<sha>"}`) |
-| `deploy.yml`의 test, smoke 단계 | 언어 런타임과 테스트 명령 |
+| `ci.yml`의 test, image-smoke 단계 | 언어 런타임과 테스트 명령 |
 
 ---
 
 ## 8. 운영 서버 및 GitHub 설정
 
-### 8-1. 운영 서버 최초 준비 (1회)
+### 8-1. GitHub (Free, 비공개 저장소)
+
+1. **Actions secrets에 운영 정보를 넣지 않습니다.** 이 구성에서는 secret이 하나도 필요 없습니다.
+2. **운영 서버용 fine-grained PAT 발급**: Settings → Developer settings → Fine-grained tokens
+   - Repository access는 **이 저장소 하나만** 선택합니다.
+   - 권한은 **Contents: Read**, **Actions: Read**만 줍니다(Metadata: Read는 자동).
+   - 만료일을 설정하고 갱신 일정을 캘린더에 적어 둡니다.
+3. **Claude가 쓰는 git 자격 증명:** 미니 PC의 `claude-worker` 계정용 토큰도 fine-grained로 발급해 **이 저장소들만** 접근하게 합니다. Free 플랜에는 branch protection이 없어서 이 토큰으로 main에 push할 수 *있다*는 점을 기억하세요. 그래서 8-3의 manual 승인 모드가 중요합니다.
+4. Settings → Actions → General → **Fork pull request workflows**: 비밀값은 원래 없지만, 기본값(포크 PR에 secrets 미전달)을 유지합니다.
+
+### 8-2. 운영 서버 최초 준비 (1회)
 
 ```bash
-# 배포 전용 계정 (이 서버에서는 docker 권한 필요. 다른 용도로 쓰지 않음)
+# 배포 전용 계정 (이 서버에서만 docker 권한)
 sudo useradd -m -s /bin/bash deploy && sudo usermod -aG docker deploy
 sudo mkdir -p /srv/myapp && sudo chown deploy: /srv/myapp && sudo chmod 700 /srv/myapp
+sudo -iu deploy
+cd /srv/myapp
 
-# 배포용 SSH 키: 공개키만 서버에 등록 (가능하면 authorized_keys 에 from="<허용 IP>" 제한)
-ssh-keygen -t ed25519 -f deploy_key -N "" -C "github-actions-deploy"
+# 1) 배포기만 수동 설치 (나머지 deploy/ 파일은 첫 배포 때 커밋에서 자동 설치)
+#    저장소의 deploy/deployer.sh, deploy/lib.sh, deploy/git-askpass.sh 를 이 폴더로 복사
+chmod 700 deployer.sh git-askpass.sh
 
-# 호스트 키 fingerprint (GitHub Secret PROD_SSH_FINGERPRINT 로 등록)
-ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}'
+# 2) 설정과 토큰
+cp .deployer.env.example .deployer.env && vi .deployer.env     # GITHUB_REPO, DEPLOY_APPROVAL ...
+vi .github-token && chmod 600 .github-token                    # 8-1 의 읽기 전용 PAT
 
-# 비밀값 3개: deploy/.env.prod.example 을 보고 서버에서 직접 작성
-sudo -u deploy vi /srv/myapp/.env.db /srv/myapp/.env.migrate /srv/myapp/.env.app
-sudo chmod 600 /srv/myapp/.env.*
+# 3) 운영 비밀값 3개 (deploy/.env.prod.example 참고)
+vi .env.db .env.migrate .env.app && chmod 600 .env.*
+
+# 4) 동작 확인 후 타이머 등록
+./deployer.sh status
+exit
+sudo cp myapp-deployer.service myapp-deployer.timer /etc/systemd/system/   # deploy/systemd/
+sudo systemctl daemon-reload && sudo systemctl enable --now myapp-deployer.timer
+journalctl -u myapp-deployer -f
 ```
 
-필요한 것: Docker Compose v2.17 이상, `curl`, `flock`(util-linux). 첫 배포 때 역할과 권한이 자동으로 만들어집니다.
+필요한 것: Docker Compose v2.17 이상, git, curl, `flock`(util-linux). 아웃바운드로 github.com, api.github.com, Docker Hub, PyPI에 접속할 수 있어야 합니다(서버에서 빌드하기 때문). **인바운드 SSH를 GitHub에 열 필요가 없습니다.** 운영 서버는 Tailscale이나 방화벽 안에 그대로 둘 수 있습니다.
 
-### 8-2. GitHub Secrets (Settings → Environments → `production`)
+### 8-3. 배포 승인 모드 (`.deployer.env`의 `DEPLOY_APPROVAL`)
 
-| Secret | 예시 | 설명 |
+| 모드 | 동작 | 추천 |
 |---|---|---|
-| `PROD_HOST` | `203.0.113.10` | 운영 서버 주소 |
-| `PROD_USER` | `deploy` | 배포 계정 |
-| `PROD_SSH_KEY` | `-----BEGIN OPENSSH PRIVATE KEY-----...` | 배포 개인키 |
-| `PROD_SSH_FINGERPRINT` | `SHA256:abc...` | 호스트 키 검증 (중간자 공격 방지) |
-| `PROD_SSH_PORT` | `22` | 생략하면 22 |
-| `PROD_APP_DIR` | `/srv/myapp` | 비밀값 파일이 있는 경로 |
+| `auto` | main에 새 커밋이 올라오고 CI가 성공하면 1분 안에 자동 배포 | 개인 사이드 프로젝트 |
+| `manual` | CI 성공 후 "승인 대기" 알림 → 폰 SSH 앱(Tailscale)에서 `./deployer.sh approve latest` | **실사용자가 있는 서비스** |
 
-- **Settings → Branches:** `main` 보호를 설정합니다. PR 필수, `test` 체크 필수, (권장) CODEOWNERS 리뷰 필수로 두고 `.github/`, `deploy/`, `alembic/versions/`의 소유자를 본인으로 지정합니다.
-- 운영 서버가 Tailscale 안에만 있다면 `deploy.yml`의 Tailscale 단계 주석을 해제합니다.
-
-### 8-3. 배포 승인 정책
-
-| 방식 | 동작 | 비고 |
-|---|---|---|
-| **A. 머지 = 배포** (템플릿 기본) | main 머지 즉시 운영 배포 | 사람의 PR 머지가 곧 승인입니다. 개인 프로젝트에 적합합니다. |
-| **B. Required reviewers** | deploy job이 승인을 기다림 | 폰의 GitHub 앱에서 승인합니다. **비공개 저장소에서는 요금제에 따라 제공되지 않을 수 있으니 GitHub 문서에서 확인하세요.** |
-| **C. 분리 (권장 확장안)** | main 머지 시 이미지 빌드와 Staging 배포까지만. 운영 배포는 `workflow_dispatch`로 SHA를 지정해 실행 | B를 쓸 수 없는 경우의 대안입니다. Staging에서 검증한 **같은 이미지(SHA/digest)**를 운영에 배포합니다. |
-
-C 방식으로 바꾸려면 `deploy` job을 별도 워크플로로 분리하고 `on: workflow_dispatch: inputs: { sha: … }`로 받으면 됩니다. Claude 세션이 쓰는 GitHub 권한으로는 이 워크플로를 실행할 수 없게 해 두세요.
+- **알림:** `NOTIFY_URL`에 ntfy 토픽 같은 주소를 넣으면 CI 대기, 승인 대기, 배포 성공·실패를 폰으로 받을 수 있습니다. 공용 ntfy.sh를 쓴다면 토픽 이름을 길고 추측하기 어렵게 정하세요. 알림 내용에는 비밀값이 들어가지 않습니다.
+- **Tailscale ACL:** 미니 PC(Claude)에서 운영 서버 SSH로 접속할 수 없게 막아 두세요. 그래야 manual 승인을 Claude가 대신할 수 없습니다.
+- 플랜을 Pro 이상으로 올리면 branch protection을 쓸 수 있습니다. 다만 Claude가 본인 계정 토큰을 쓰면 PR을 직접 머지할 수도 있으므로, manual 승인 관문은 그대로 유용합니다.
 
 ### 8-4. 리버스 프록시 예시 (Caddy)
 
@@ -415,7 +511,7 @@ myapp.example.com {
 }
 ```
 
-uvicorn은 `--proxy-headers --forwarded-allow-ips "*"`로 실행됩니다. 그래서 실제 클라이언트 IP와 https 스킴이 앱에 전달됩니다(0-3 참고).
+uvicorn은 `--proxy-headers --forwarded-allow-ips "*"`로 실행됩니다. 그래서 실제 클라이언트 IP와 https 스킴이 앱에 전달됩니다(0-B 참고).
 
 ---
 
@@ -423,17 +519,22 @@ uvicorn은 `--proxy-headers --forwarded-allow-ips "*"`로 실행됩니다. 그�
 
 | 상황 | 동작 |
 |---|---|
-| 배포 직후 교체나 헬스체크 실패 | `deploy.sh`가 **이전 이미지로 자동 복구** (DB는 그대로) |
+| 배포 직후 교체나 헬스체크 실패 | `deploy.sh`가 **이전 이미지로 자동 복구** (DB는 그대로). deployer는 그 SHA를 재시도하지 않음 |
 | 배포 후 기능 문제 (스키마는 정상) | `./rollback.sh <이전_SHA>` |
 | 스키마나 데이터까지 되돌려야 함 | `./rollback.sh <이전_SHA> backups/db_….sql.gz` |
 
 ```bash
 cd /srv/myapp
-cat .image.env .deploy-state                # 현재 버전 / 마지막 배포 단계
+./deployer.sh status                        # 운영 버전 / main 최신 / CI / 승인 / 일시정지
+cat .deploy-state                           # 마지막 배포 단계
 ls -lt backups/                             # db_<시각>_from-<이전>_to-<새>.sql.gz
 ./rollback.sh 1a2b3c4…                      # 앱만
 ./rollback.sh 1a2b3c4… backups/db_…_from-1a2b3c4_to-9f8e7d6.sql.gz    # 앱 + DB
+./deployer.sh resume                        # 수정 커밋이 main 에 올라간 뒤 자동 배포 재개
 ```
+
+- `rollback.sh`는 실행할 때 **자동 배포를 일시정지**합니다. 그러지 않으면 deployer가 1분 안에 main(문제가 된 커밋)을 다시 배포합니다.
+- 롤백할 이미지가 서버에서 이미 정리됐다면 `rollback.sh`가 그 커밋을 다시 빌드합니다(`deployer.sh build`).
 
 **DB 복원 절차 (`rollback.sh`)**
 1. 백업 파일의 gzip 무결성을 확인합니다.
@@ -451,7 +552,7 @@ ls -lt backups/                             # db_<시각>_from-<이전>_to-<새>
 
 1. **마이그레이션은 하위 호환되게 작성하세요 (expand → contract).** 컬럼 삭제나 이름 변경은 "추가 → 코드 전환 → 다음 배포에서 삭제" 순서로 나눕니다. 그래야 자동 롤백된 이전 앱이 새 스키마에서 동작합니다.
 2. **CI 마이그레이션 검증의 한계:** 빈 DB에서 성공해도 실데이터가 있는 DB에서 성공한다는 보장은 없습니다. Staging에서 운영 스키마와 비식별 데이터로 검증하세요. 대용량 테이블은 lock 시간도 확인해야 합니다.
-3. **GHCR PAT:** 서버에 없는 오래된 이미지로 롤백하려면, 배포 계정으로 `read:packages` PAT를 써서 `docker login ghcr.io`를 해 두세요. 배포 스크립트는 이 로그인을 건드리지 않습니다.
+3. **서버 빌드의 재현성:** 운영 서버는 CI와 같은 Dockerfile로 빌드하지만, 베이스 이미지(`python:3.12-slim`)나 pip 패키지가 그 사이에 바뀔 수 있습니다. 재현성이 중요하면 베이스 이미지를 digest로 고정하고 lock 파일을 쓰세요(7번).
 4. **외부 백업:** `backups/`는 운영 서버 디스크에만 있습니다. 서버를 통째로 잃는 경우에 대비해 S3, NAS 등으로 주기적으로 복사하고, **정기적으로 실제 복원 훈련**을 하세요.
 5. **회사 정책:** 사내 소스와 데이터가 Anthropic으로 전송됩니다. 계정 유형(개인/Team/Enterprise)을 보안 담당자와 확인하세요.
 6. **deny 규칙의 한계:** `.claude/settings.json`은 명령어 접두사 기준 매칭이라 우회할 수 있습니다. 실제 방어는 6장의 1~5층이 담당합니다.
@@ -461,40 +562,38 @@ ls -lt backups/                             # db_<시각>_from-<이전>_to-<새>
 
 ## 11. 구축 및 개선 체크리스트
 
-**v1.1에서 템플릿에 반영 완료**
+**템플릿에 반영 완료 (v1.1 → v1.2)**
 - [x] Compose 변수 우선순위 롤백 버그 수정 + 이미지 검증
-- [x] 운영 DB 계정 3개 분리 + 비밀값 파일 분리
-- [x] 단일 트랜잭션 복원 + 임시 DB 시험 복원 + 안전 백업
-- [x] 단계별 실패 처리, `.deploy-state`, 교체 실패 시 자동 롤백
-- [x] flock, umask 077, 백업 개수·기간 정리, 이미지 보존 정책, 임시 DOCKER_CONFIG
-- [x] SSH fingerprint 검증, Dependabot
-- [x] Dev/Test DB 분리, 테스트 가드 강화
-- [x] 빌드된 이미지 smoke test, Alembic head 검사
-- [x] 다중 프로젝트 이름·포트 변수화, `HOME=/tmp`, `/health/live`
+- [x] 운영 DB 계정 3개 분리, 비밀값 파일 분리, 단일 트랜잭션 복원과 시험 복원
+- [x] 단계별 실패 처리, `.deploy-state`, flock, umask 077, 백업과 이미지 보존 정책
+- [x] Dev/Test DB 분리, 테스트 가드, 이미지 smoke test, Alembic head 검사
+- [x] **Free 플랜 비공개 저장소용 Pull 배포**: GitHub에 비밀값 없음, CI 성공 확인, manual 승인, 일시정지·재개, 알림
+- [x] 첫 배포가 실패로 보고되던 정리 단계 버그 수정
+- [x] `new-project.sh`: 폰에서 새 프로젝트 생성 + Remote Control 세션 시작
 
 **1단계: 환경 구축 (직접 수행)**
 - [ ] 미니 PC: Ubuntu, 자동 부팅, UPS, `claude-worker` 계정, rootless Docker
-- [ ] Tailscale, Claude Code, tmux + Remote Control로 폰 접속 확인
-- [ ] 템플릿을 프로젝트 저장소 루트로 복사, `make dev-up`, `make test` 통과, `CLAUDE.md` 작성
-- [ ] 운영 서버: `deploy` 계정, SSH 키, 비밀값 파일 3개, 리버스 프록시와 HTTPS
-- [ ] GitHub: `production` Environment, Secrets 6개, branch protection, CODEOWNERS
-- [ ] 배포 승인 정책 결정 (8-3의 A/B/C)
-- [ ] 첫 배포 → 일부러 실패시켜 자동 롤백 확인 → `rollback.sh`로 DB 복원 리허설
-- [ ] Actions를 커밋 SHA로 고정
+- [ ] Tailscale, Claude Code, **런처 세션**(3-7) + `new-project` 설치
+- [ ] 첫 프로젝트 생성 → `make dev-up`, `make test` 통과 → `CLAUDE.md` 작성 → GitHub 비공개 저장소 연결
+- [ ] 운영 서버: `deploy` 계정, deployer 설치, 읽기 전용 PAT, 비밀값 파일 3개, systemd 타이머
+- [ ] Tailscale ACL: 미니 PC에서 운영 서버로 접속 차단
+- [ ] 승인 모드 결정 (`auto` / `manual`), 알림(`NOTIFY_URL`) 설정
+- [ ] 리버스 프록시와 HTTPS
+- [ ] 첫 배포 → 일부러 실패시켜 자동 롤백 확인 → `rollback.sh`로 DB 복원 리허설 → `resume`
+- [ ] Actions를 커밋 SHA로 고정, PAT 만료 일정 등록
 
 **P1: 검증 강화 (로드맵)**
-- [ ] Staging 서버 + 운영 배포 분리 (8-3 C)
+- [ ] Staging 서버 (같은 deployer를 `DEPLOY_APPROVAL=auto`로 두고, 운영은 `manual`로)
 - [ ] Playwright UI 테스트, 배포 후 smoke test
 - [ ] 백업 외부 복사 자동화 + 주기적 복원 테스트, PITR 검토
 - [ ] 사내 개발 DB, Kafka, Qdrant 연동 설정 (4-4)
-- [ ] 이미지 digest 기록, 의존성과 이미지 취약점 검사 (Trivy 등)
+- [ ] 베이스 이미지 digest 고정, 의존성 lock 파일, 취약점 검사 (Trivy 등)
 
 **P2: 원격 개발 편의성**
 - [ ] code-server, CloudBeaver (개발 DB 전용)
-- [ ] 개발 서버 리버스 프록시와 프로젝트별 도메인 (`chatbot.dev.example.com` 등)
-- [ ] Git worktree 병렬 개발 정착 (3-6)
-- [ ] systemd로 재부팅 후 자동 복구, 디스크와 로그 정리
-- [ ] 배포 성공·실패 알림 (Slack, Telegram)
+- [ ] 개발 서버 리버스 프록시와 프로젝트별 도메인
+- [ ] Git worktree 병렬 개발 (3-6)
+- [ ] systemd로 런처 세션과 개발 컨테이너 자동 복구
 - [ ] 통합 AI 개발 관리 포털 (환경이 안정된 뒤)
 
 ---
@@ -503,13 +602,117 @@ ls -lt backups/                             # db_<시각>_from-<이전>_to-<새>
 
 > 아래 내용은 저장소의 `templates/fastapi-docker-deploy/`와 같습니다.
 
-### `.github/workflows/deploy.yml`
+### `new-project.sh (templates/ 바로 아래)`
+
+```text
+#!/usr/bin/env bash
+# 미니 PC 에서 새 프로젝트를 한 번에 만드는 스크립트 (폰에서 Claude 에게 시켜도 되고, SSH 앱에서 직접 실행해도 됨)
+#
+#   new-project <이름> [--start] [--template <경로>] [--no-template]
+#
+#   1) ~/projects/<이름> 폴더 생성 (PROJECTS_DIR 로 변경 가능)
+#   2) 템플릿 복사 (기본: ~/templates/fastapi-docker-deploy) + git init + 첫 커밋
+#   3) .env.dev 생성: PROJECT_NAME, 다른 프로젝트와 겹치지 않는 APP_PORT/DB_PORT, 랜덤 개발 DB 비밀번호
+#   4) --start: tmux 세션에서 `claude remote-control` 실행 → Claude 앱 목록에 새 세션이 나타남
+#
+# 설치: install -m 755 new-project.sh ~/bin/new-project   (~/bin 이 PATH 에 있어야 함)
+set -euo pipefail
+
+PROJECTS_DIR="${PROJECTS_DIR:-$HOME/projects}"
+TEMPLATE_DIR="${TEMPLATE_DIR:-$HOME/templates/fastapi-docker-deploy}"
+CLAUDE_CMD="${CLAUDE_CMD:-claude remote-control}"
+APP_PORT_BASE="${APP_PORT_BASE:-8101}"
+DB_PORT_BASE="${DB_PORT_BASE:-15431}"
+
+usage() { sed -n '2,12p' "$0"; exit 1; }
+
+NAME="" START=0 USE_TEMPLATE=1
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --start) START=1 ;;
+    --template) TEMPLATE_DIR="${2:?}"; shift ;;
+    --no-template) USE_TEMPLATE=0 ;;
+    -h|--help) usage ;;
+    -*) echo "알 수 없는 옵션: $1" >&2; usage ;;
+    *) [[ -z "$NAME" ]] || usage; NAME="$1" ;;
+  esac
+  shift
+done
+[[ -n "$NAME" ]] || usage
+# compose 프로젝트명·DB 이름·tmux 세션명으로 쓰이므로 소문자/숫자/하이픈만
+[[ "$NAME" =~ ^[a-z][a-z0-9-]{1,30}$ ]] || { echo "이름은 소문자로 시작, 소문자·숫자·하이픈 2~31자: '$NAME'" >&2; exit 1; }
+
+DIR="$PROJECTS_DIR/$NAME"
+[[ -e "$DIR" ]] && { echo "이미 존재합니다: $DIR" >&2; exit 1; }
+mkdir -p "$PROJECTS_DIR"
+
+# 다른 프로젝트들의 .env.dev 에서 사용 중인 포트를 모아 비어 있는 다음 번호 선택
+used_ports() { cat "$PROJECTS_DIR"/*/.env.dev 2>/dev/null | grep -E "^$1=" | cut -d= -f2 | tr -d ' \r' || true; }
+port_in_use() { ss -ltnH "sport = :$1" 2>/dev/null | grep -q . ; }
+next_port() {  # $1=변수명 $2=시작 번호
+  local p="$2" used; used=$(used_ports "$1")
+  while grep -qxF "$p" <<<"$used" || port_in_use "$p"; do p=$((p + 1)); done
+  echo "$p"
+}
+APP_PORT=$(next_port APP_PORT "$APP_PORT_BASE")
+DB_PORT=$(next_port DB_PORT "$DB_PORT_BASE")
+
+if [[ $USE_TEMPLATE -eq 1 ]]; then
+  [[ -d "$TEMPLATE_DIR" ]] || { echo "템플릿 없음: $TEMPLATE_DIR (--no-template 로 빈 폴더 생성 가능)" >&2; exit 1; }
+  cp -r "$TEMPLATE_DIR/." "$DIR/"
+  rm -rf "$DIR/.git" "$DIR/.env.dev"
+else
+  mkdir -p "$DIR"
+fi
+
+if [[ -f "$DIR/.env.dev.example" ]]; then
+  DB_USER="${NAME//-/_}_dev"
+  DB_PASS="$(head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 20)"
+  sed -e "s/^PROJECT_NAME=.*/PROJECT_NAME=$NAME/" \
+      -e "s/^APP_PORT=.*/APP_PORT=$APP_PORT/" \
+      -e "s/^DB_PORT=.*/DB_PORT=$DB_PORT/" \
+      -e "s/^DEV_UID=.*/DEV_UID=$(id -u)/" \
+      -e "s/^DEV_GID=.*/DEV_GID=$(id -g)/" \
+      -e "s/myapp_dev/$DB_USER/g" \
+      -e "s/dev_password_change_me/$DB_PASS/g" \
+      "$DIR/.env.dev.example" > "$DIR/.env.dev"
+  chmod 600 "$DIR/.env.dev"
+fi
+
+git -C "$DIR" init -q -b main
+git -C "$DIR" add -A
+git -C "$DIR" -c user.name="${GIT_AUTHOR_NAME:-$(git config user.name || echo dev)}" \
+              -c user.email="${GIT_AUTHOR_EMAIL:-$(git config user.email || echo dev@localhost)}" \
+              commit -qm "Initial project from template" --allow-empty
+
+echo "✅ 프로젝트 생성: $DIR"
+[[ -f "$DIR/.env.dev" ]] && echo "   APP_PORT=$APP_PORT  DB_PORT=$DB_PORT  (cd $DIR && make dev-up)"
+
+if [[ $START -eq 1 ]]; then
+  command -v tmux >/dev/null || { echo "tmux 가 없어 세션을 시작하지 못했습니다" >&2; exit 1; }
+  if tmux has-session -t "$NAME" 2>/dev/null; then
+    echo "   tmux 세션 '$NAME' 이 이미 있습니다"
+  else
+    tmux new-session -d -s "$NAME" -c "$DIR" "$CLAUDE_CMD"
+    echo "   tmux 세션 '$NAME' 에서 '$CLAUDE_CMD' 실행 → Claude 앱 세션 목록을 새로고침하세요"
+    echo "   (나타나지 않으면 SSH 로 'tmux attach -t $NAME' 해서 첫 실행 확인 화면을 처리)"
+  fi
+fi
+
+echo "   GitHub 저장소 연결: 비공개 저장소를 만든 뒤"
+echo "   git -C $DIR remote add origin git@github.com:<you>/$NAME.git && git -C $DIR push -u origin main"
+```
+
+### `.github/workflows/ci.yml`
 
 ```yaml
-name: CI/CD
+name: CI
 
-# PR        → 테스트만
-# main 머지 → 테스트 → 이미지 빌드(GHCR) → 운영 배포(백업·마이그레이션·헬스체크·자동 롤백)
+# GitHub Free + 비공개 저장소용 (Pull 배포 방식)
+# - 이 워크플로는 운영 비밀값을 전혀 쓰지 않습니다. (Free 플랜 비공개 저장소는 Environment secrets·branch
+#   protection 이 없어 Repository secret 을 아무 브랜치의 워크플로나 읽을 수 있기 때문)
+# - 운영 서버의 deployer.sh 가 main 의 새 커밋을 발견하면, 그 커밋에 대한 이 워크플로(push 이벤트)의
+#   성공을 GitHub API 로 확인한 뒤 직접 빌드·배포합니다.
 on:
   pull_request:
     branches: [main]
@@ -520,9 +723,9 @@ on:
 permissions:
   contents: read
 
-# 공급망 보안: 운영 SSH 키를 다루는 서드파티 액션(appleboy/*)은 커밋 SHA 로 고정 권장
-#   예) uses: appleboy/ssh-action@<40자리 커밋 SHA>  # v1.x.y
-#   SHA 확인: git ls-remote https://github.com/appleboy/ssh-action refs/tags/<태그>
+# 공급망 보안: 서드파티 액션은 커밋 SHA 로 고정 권장
+#   예) uses: docker/build-push-action@<40자리 커밋 SHA>  # v6.x.y
+#   SHA 확인: git ls-remote https://github.com/docker/build-push-action refs/tags/<태그>
 #   고정 후에는 .github/dependabot.yml 이 새 버전을 PR 로 제안합니다.
 
 jobs:
@@ -570,13 +773,11 @@ jobs:
       - name: Tests
         run: pytest
 
-  build-and-push:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+  # main 에서만: 운영 서버가 빌드할 것과 같은 Dockerfile 로 이미지를 만들어 실제 기동 검증
+  image-smoke:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: test
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
     services:
       postgres:
         image: postgres:16-alpine
@@ -590,18 +791,12 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
-    outputs:
-      image_name: ${{ steps.meta.outputs.image_name }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Image name (lowercase)
-        id: meta
-        run: echo "image_name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-
       - uses: docker/setup-buildx-action@v3
 
-      - name: Build image (local, not pushed yet)
+      - name: Build image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -612,7 +807,6 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # 소스가 아니라 "실제로 배포될 이미지"가 마이그레이션·기동·/health 를 통과하는지 확인
       - name: Smoke test built image
         env:
           DATABASE_URL: postgresql+psycopg://smoke_user:smoke_password@127.0.0.1:5432/smoke_db
@@ -627,78 +821,6 @@ jobs:
           done
           docker logs smoke
           [ "$ok" = 1 ] || { echo "::error::빌드된 이미지 smoke test 실패"; exit 1; }
-
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Push image (same build, from cache)
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          build-args: |
-            APP_VERSION=${{ github.sha }}
-          tags: |
-            ${{ steps.meta.outputs.image_name }}:${{ github.sha }}
-            ${{ steps.meta.outputs.image_name }}:latest
-          cache-from: type=gha
-
-  deploy:
-    needs: build-and-push
-    runs-on: ubuntu-latest
-    # Settings → Environments → production 에서 Required reviewers 를 켜면 수동 승인 후 배포
-    # (비공개 저장소에서 이 기능은 GitHub 요금제에 따라 제공되지 않을 수 있음 → 가이드 8-2 참고)
-    environment: production
-    concurrency:
-      group: deploy-production
-      cancel-in-progress: false
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      - uses: actions/checkout@v4
-
-      # (선택) 운영 서버가 Tailscale 안에만 있는 경우
-      # - uses: tailscale/github-action@v3
-      #   with:
-      #     oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
-      #     oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
-      #     tags: tag:ci
-
-      - name: Upload compose & scripts
-        uses: appleboy/scp-action@v0.1.7
-        with:
-          host: ${{ secrets.PROD_HOST }}
-          username: ${{ secrets.PROD_USER }}
-          key: ${{ secrets.PROD_SSH_KEY }}
-          port: ${{ secrets.PROD_SSH_PORT || 22 }}
-          fingerprint: ${{ secrets.PROD_SSH_FINGERPRINT }}   # 호스트 키 검증 (MITM 방지)
-          source: deploy/docker-compose.prod.yml,deploy/deploy.sh,deploy/rollback.sh,deploy/lib.sh,deploy/db-roles.sql
-          target: ${{ secrets.PROD_APP_DIR }}
-          strip_components: 1
-
-      - name: Deploy
-        uses: appleboy/ssh-action@v1
-        env:
-          IMAGE_NAME: ${{ needs.build-and-push.outputs.image_name }}
-          IMAGE_TAG: ${{ github.sha }}
-          GHCR_USER: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PROD_APP_DIR: ${{ secrets.PROD_APP_DIR }}
-        with:
-          host: ${{ secrets.PROD_HOST }}
-          username: ${{ secrets.PROD_USER }}
-          key: ${{ secrets.PROD_SSH_KEY }}
-          port: ${{ secrets.PROD_SSH_PORT || 22 }}
-          fingerprint: ${{ secrets.PROD_SSH_FINGERPRINT }}
-          envs: IMAGE_NAME,IMAGE_TAG,GHCR_USER,GHCR_TOKEN,PROD_APP_DIR
-          command_timeout: 15m
-          script: |
-            chmod 700 "$PROD_APP_DIR/deploy.sh" "$PROD_APP_DIR/rollback.sh"
-            bash "$PROD_APP_DIR/deploy.sh" "$IMAGE_NAME" "$IMAGE_TAG"
 ```
 
 ### `.github/dependabot.yml`
@@ -759,6 +881,242 @@ services:
 
 volumes:
   dev_pgdata:
+```
+
+### `deploy/deployer.sh`
+
+```bash
+#!/usr/bin/env bash
+# 운영 서버 Pull 배포기 (GitHub Free + 비공개 저장소용)
+#
+# GitHub 에는 운영 비밀값을 두지 않습니다. 운영 서버가 main 의 새 커밋을 확인하고,
+# 그 커밋의 CI(push 이벤트) 성공을 GitHub API 로 검증한 뒤, 직접 빌드해서 deploy.sh 로 배포합니다.
+#
+#   ./deployer.sh run                   # systemd 타이머가 1분마다 실행
+#   ./deployer.sh status                # 현재/대기 중 버전, CI, 승인, 일시정지 상태
+#   ./deployer.sh approve <sha|latest>  # DEPLOY_APPROVAL=manual 일 때 사람이 승인
+#   ./deployer.sh pause | resume        # 자동 배포 일시정지/재개 (resume 은 실패 기록도 초기화)
+#   ./deployer.sh build <sha>           # 특정 커밋 이미지를 로컬에 빌드 (롤백용)
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+# shellcheck source=deploy/lib.sh
+source ./lib.sh
+LOG_TAG=deployer
+
+[[ -f .deployer.env ]] || { echo ".deployer.env 가 없습니다 (.deployer.env.example 참고)" >&2; exit 1; }
+GITHUB_REPO="$(env_value GITHUB_REPO .deployer.env)"
+WORKFLOW_FILE="$(env_value WORKFLOW_FILE .deployer.env)"; WORKFLOW_FILE="${WORKFLOW_FILE:-ci.yml}"
+DEPLOY_APPROVAL="$(env_value DEPLOY_APPROVAL .deployer.env)"; DEPLOY_APPROVAL="${DEPLOY_APPROVAL:-auto}"
+NOTIFY_URL="$(env_value NOTIFY_URL .deployer.env)"
+DOCKER_BUILD_OPTS="$(grep -E '^DOCKER_BUILD_OPTS=' .deployer.env | cut -d= -f2- || true)"
+: "${GITHUB_REPO:?.deployer.env 에 GITHUB_REPO=owner/repo 필요}"
+
+# 테스트/GitHub Enterprise 용으로만 덮어쓰기
+GIT_REMOTE_URL="${GIT_REMOTE_URL:-https://github.com/${GITHUB_REPO}.git}"
+GITHUB_API="${GITHUB_API:-https://api.github.com}"
+
+export DEPLOYER_TOKEN_FILE="$PWD/.github-token"
+export GIT_ASKPASS="$PWD/git-askpass.sh" GIT_TERMINAL_PROMPT=0
+PROJECT_NAME="$(env_value PROJECT_NAME .env.app)"; PROJECT_NAME="${PROJECT_NAME:-myapp}"
+LOCAL_IMAGE="local/${PROJECT_NAME}"
+SRC=src.git
+
+git_src() { git -C "$SRC" "$@"; }
+ensure_src() { [[ -d "$SRC" ]] || git init -q --bare "$SRC"; }
+
+# main 의 최신 커밋을 가져와 SHA 출력
+fetch_main() {
+  ensure_src
+  git_src fetch -q --depth 1 "$GIT_REMOTE_URL" refs/heads/main
+  git_src rev-parse FETCH_HEAD
+}
+
+# GitHub API 호출 (토큰은 헤더 파일로 전달 → 프로세스 목록에 노출 안 됨)
+api() {
+  curl -fsS --max-time 20 \
+    -H "Accept: application/vnd.github+json" -H "X-GitHub-Api-Version: 2022-11-28" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$DEPLOYER_TOKEN_FILE")") \
+    "$GITHUB_API$1"
+}
+
+# 그 커밋에 대한 CI 워크플로(push 이벤트)가 성공했는가
+# 워크플로 정의는 커밋 안에 있으므로, 같은 SHA 의 실행은 곧 main 의 실제 CI 정의로 돈 것이다.
+ci_passed() {
+  api "/repos/${GITHUB_REPO}/actions/workflows/${WORKFLOW_FILE}/runs?head_sha=$1&event=push&status=success&per_page=1" \
+    | grep -qE '"total_count":[[:space:]]*[1-9]'
+}
+
+notify() {
+  log "$1"
+  [[ -n "$NOTIFY_URL" ]] && curl -fsS --max-time 10 -d "[${PROJECT_NAME}] $1" "$NOTIFY_URL" >/dev/null 2>&1 || true
+}
+
+# 1분마다 같은 메시지가 쌓이지 않도록 키별로 한 번만 알림
+notify_once() {  # $1=key $2=message
+  grep -qxF "$1" .deployer-seen 2>/dev/null && return 0
+  echo "$1" >> .deployer-seen
+  notify "$2"
+}
+
+build_image() {  # $1=sha
+  if docker image inspect "$LOCAL_IMAGE:$1" >/dev/null 2>&1; then return 0; fi
+  ensure_src
+  git_src cat-file -e "$1^{commit}" 2>/dev/null || git_src fetch -q --depth 1 "$GIT_REMOTE_URL" "$1"
+  log "이미지 빌드: $LOCAL_IMAGE:${1:0:7}"
+  # shellcheck disable=SC2086  # DOCKER_BUILD_OPTS 는 의도적으로 단어 분리
+  git_src archive "$1" | docker build -q $DOCKER_BUILD_OPTS --build-arg APP_VERSION="$1" -t "$LOCAL_IMAGE:$1" - >/dev/null
+}
+
+# 검증된 커밋의 deploy/ 폴더로 compose·스크립트 갱신 (실행 중인 deployer.sh 자신은 제외: 수동 갱신)
+install_deploy_files() {  # $1=sha
+  local tmp f mode
+  tmp=$(mktemp -d)
+  git_src archive "$1" deploy | tar -x -C "$tmp"
+  for f in docker-compose.prod.yml deploy.sh rollback.sh lib.sh db-roles.sql git-askpass.sh; do
+    [[ -f "$tmp/deploy/$f" ]] || continue
+    if [[ "$f" == *.sh ]]; then mode=700; else mode=600; fi
+    install -m "$mode" "$tmp/deploy/$f" "./.$f.new" && mv -f "./.$f.new" "./$f"
+  done
+  if ! cmp -s "$tmp/deploy/deployer.sh" ./deployer.sh 2>/dev/null; then
+    notify_once "deployer-update-$1" "ℹ️ main 의 deployer.sh 가 서버 것과 다릅니다. 확인 후 수동으로 갱신하세요."
+  fi
+  rm -rf "$tmp"
+}
+
+resolve_sha() {  # 짧은 SHA / latest → 전체 SHA
+  if [[ "$1" == latest ]]; then fetch_main; return; fi
+  ensure_src
+  git_src rev-parse --verify -q "$1^{commit}" 2>/dev/null || { fetch_main >/dev/null; git_src rev-parse --verify -q "$1^{commit}"; } \
+    || { log "커밋을 찾을 수 없습니다: $1 (main 최신이 아니면 전체 SHA 로 지정)"; exit 1; }
+}
+
+cmd_run() {
+  exec 8>.deployer.lock
+  flock -n 8 || exit 0                       # 이전 실행이 아직 진행 중
+  [[ -f .deploy-paused ]] && exit 0
+
+  local sha cur
+  sha=$(fetch_main)
+  cur=$(env_value IMAGE_TAG .image.env)
+  [[ "$sha" == "$cur" ]] && exit 0
+  if grep -qxF "$sha" .deploy-failed 2>/dev/null; then exit 0; fi   # 실패한 커밋은 재시도 안 함
+
+  ci_passed "$sha" || { notify_once "ci-$sha" "⏳ main ${sha:0:7}: CI 성공 대기 중"; exit 0; }
+
+  if [[ "$DEPLOY_APPROVAL" == manual && ! -f "approvals/$sha" ]]; then
+    notify_once "approval-$sha" "✋ main ${sha:0:7}: CI 통과, 승인 대기 → ./deployer.sh approve ${sha:0:7}"
+    exit 0
+  fi
+
+  notify "🚀 배포 시작: ${sha:0:7} (현재 ${cur:0:7})"
+  install_deploy_files "$sha"
+  if ! build_image "$sha"; then
+    echo "$sha" >> .deploy-failed
+    notify "❌ 빌드 실패: ${sha:0:7} (운영 변경 없음)"; exit 1
+  fi
+  if bash ./deploy.sh "$LOCAL_IMAGE" "$sha"; then
+    notify "✅ 배포 성공: ${sha:0:7}"
+  else
+    echo "$sha" >> .deploy-failed
+    notify "❌ 배포 실패: ${sha:0:7} → 현재 $(env_value IMAGE_TAG .image.env | cut -c1-7) 운영 중. 로그: journalctl -u ${PROJECT_NAME}-deployer"
+    exit 1
+  fi
+}
+
+cmd_status() {
+  local main
+  main=$(fetch_main)
+  echo "모드        : $DEPLOY_APPROVAL"
+  echo "운영 중     : $(env_value IMAGE_TAG .image.env)"
+  echo "main 최신   : $main"
+  if ci_passed "$main"; then echo "CI          : 성공"; else echo "CI          : 미완료/실패"; fi
+  [[ -f "approvals/$main" ]] && echo "승인        : 완료"
+  grep -qxF "$main" .deploy-failed 2>/dev/null && echo "주의        : 이 커밋은 배포 실패 기록이 있어 재시도하지 않음 (resume 으로 초기화)"
+  [[ -f .deploy-paused ]] && echo "일시정지    : $(cat .deploy-paused)"
+  [[ -f .deploy-state ]] && { echo "--- 마지막 배포 단계"; cat .deploy-state; }
+  return 0
+}
+
+case "${1:-}" in
+  run)     cmd_run ;;
+  status)  cmd_status ;;
+  approve) sha=$(resolve_sha "${2:?usage: deployer.sh approve <sha|latest>}")
+           mkdir -p approvals && date -Is > "approvals/$sha" && log "승인: ${sha:0:7} (다음 실행 때 배포)" ;;
+  pause)   echo "$(date -Is) ${2:-수동 일시정지}" > .deploy-paused && log "자동 배포 일시정지" ;;
+  resume)  rm -f .deploy-paused .deploy-failed .deployer-seen && log "자동 배포 재개 (실패 기록 초기화)" ;;
+  build)   exec 8>.deployer.lock; flock 8; sha=$(resolve_sha "${2:?usage: deployer.sh build <sha>}"); build_image "$sha"; log "준비됨: $LOCAL_IMAGE:$sha" ;;
+  *)       sed -n '2,12p' "$0"; exit 1 ;;
+esac
+```
+
+### `deploy/git-askpass.sh`
+
+```bash
+#!/bin/sh
+# git 이 HTTPS 인증을 물을 때 토큰을 파일에서 읽어 응답 (토큰이 명령행/프로세스 목록에 노출되지 않음)
+case "$1" in
+  Username*) echo x-access-token ;;
+  *) cat "${DEPLOYER_TOKEN_FILE:?}" ;;
+esac
+```
+
+### `deploy/.deployer.env.example`
+
+```text
+# 운영 서버의 PROD_APP_DIR 에 .deployer.env 로 복사 (비밀값 아님)
+# 토큰은 별도 파일 .github-token 에 저장 (chmod 600)
+
+# owner/repo
+GITHUB_REPO=your-name/your-repo
+# CI 워크플로 파일 이름 (.github/workflows/ 아래)
+WORKFLOW_FILE=ci.yml
+
+# auto   : main 에 새 커밋 + CI 성공 → 자동 배포 (머지 = 배포)
+# manual : CI 성공 후 사람이 `./deployer.sh approve latest` 해야 배포 (Claude 가 닿지 않는 승인 관문)
+DEPLOY_APPROVAL=auto
+
+# (선택) 배포 시작/성공/실패/승인 대기 알림. ntfy 토픽 URL 등 POST 받는 주소
+#   예) https://ntfy.sh/<추측하기 어려운 긴 토픽명>
+NOTIFY_URL=
+
+# (선택) 운영 서버에서 docker build 시 추가 옵션 (사내 프록시 등)
+#   예) --network host --build-arg HTTPS_PROXY=http://proxy.internal:3128
+DOCKER_BUILD_OPTS=
+```
+
+### `deploy/systemd/myapp-deployer.service`
+
+```ini
+# /etc/systemd/system/myapp-deployer.service  (경로·계정·이름은 프로젝트에 맞게)
+[Unit]
+Description=myapp pull deployer (main → build → deploy)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=deploy
+WorkingDirectory=/srv/myapp
+ExecStart=/srv/myapp/deployer.sh run
+TimeoutStartSec=30min
+```
+
+### `deploy/systemd/myapp-deployer.timer`
+
+```ini
+# /etc/systemd/system/myapp-deployer.timer
+# 활성화: sudo systemctl daemon-reload && sudo systemctl enable --now myapp-deployer.timer
+# 로그:   journalctl -u myapp-deployer -f
+[Unit]
+Description=Check main for new commits every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=60s
+
+[Install]
+WantedBy=timers.target
 ```
 
 ### `deploy/docker-compose.prod.yml`
@@ -828,7 +1186,7 @@ networks:
 
 ```bash
 #!/usr/bin/env bash
-# 운영 서버에서 실행 (GitHub Actions 가 SSH 로 호출)
+# 운영 서버에서 실행 (보통 deployer.sh 가 호출. 레지스트리 이미지로 직접 호출도 가능)
 #   ./deploy.sh <image_name> <image_tag>
 # 순서: 잠금 → DB 기동 → 역할/권한 보장 → DB 백업 → pull → 마이그레이션(migrator 계정)
 #       → 앱 교체 → /health 버전 확인 → 실패 시 이전 이미지로 자동 롤백
@@ -911,8 +1269,12 @@ backup_db "$NEW_ENV" "$BACKUP" || { log "백업 실패 → 배포 중단 (운영
 log "    백업: $BACKUP ($(du -h "$BACKUP" | cut -f1))"
 
 set_state "pull" "$NEW_TAG"
-log "4/7 이미지 pull: $NEW_IMAGE_NAME:$NEW_TAG"
-compose "$NEW_ENV" pull app || { log "pull 실패 → 배포 중단 (운영 변경 없음)"; exit 1; }
+if docker image inspect "$NEW_IMAGE_NAME:$NEW_TAG" >/dev/null 2>&1; then
+  log "4/7 이미지: 로컬 빌드본 사용 ($NEW_IMAGE_NAME:${NEW_TAG:0:7})"
+else
+  log "4/7 이미지 pull: $NEW_IMAGE_NAME:$NEW_TAG"
+  compose "$NEW_ENV" pull app || { log "pull 실패 → 배포 중단 (운영 변경 없음)"; exit 1; }
+fi
 
 set_state "migrate" "$NEW_TAG"
 log "5/7 마이그레이션 (migrator 계정, alembic upgrade head)"
@@ -936,10 +1298,11 @@ mv "$NEW_ENV" "$CUR_ENV"
 set_state "done" "$NEW_TAG"
 
 # 정리: 백업은 최근 N개 + N일 이내만 유지 / 이미지는 최근 KEEP_IMAGES 개 유지
-ls -1t backups/db_*.sql.gz | tail -n +"$((KEEP_BACKUPS + 1))" | xargs -r rm --
+# (정리 단계 실패가 배포 실패로 보고되지 않도록 || true)
+ls -1t backups/db_*.sql.gz | tail -n +"$((KEEP_BACKUPS + 1))" | xargs -r rm -- || true
 find backups -name 'db_*.sql.gz' -mtime +"$KEEP_BACKUP_DAYS" -delete
 docker images "$NEW_IMAGE_NAME" --format '{{.Tag}}' \
-  | grep -vxF -e "$NEW_TAG" -e "${PREV_TAG:-__none__}" -e latest -e '<none>' \
+  | { grep -vxF -e "$NEW_TAG" -e "${PREV_TAG:-__none__}" -e latest -e '<none>' || true; } \
   | tail -n +"$((KEEP_IMAGES - 1))" \
   | while read -r old; do docker rmi "$NEW_IMAGE_NAME:$old" >/dev/null 2>&1 || true; done
 docker image prune -f >/dev/null
@@ -1034,7 +1397,7 @@ LOG_TAG=rollback
 TAG="${1:?usage: rollback.sh <image_tag> [backup.sql.gz]}"
 BACKUP="${2:-}"
 IMAGE_NAME_VAL="$(env_value IMAGE_NAME .image.env)"; IMAGE_NAME_VAL="${ROLLBACK_IMAGE_NAME:-$IMAGE_NAME_VAL}"
-: "${IMAGE_NAME_VAL:?이미지 이름을 알 수 없습니다. ROLLBACK_IMAGE_NAME=ghcr.io/<owner>/<repo> ./rollback.sh ... 로 실행}"
+: "${IMAGE_NAME_VAL:?이미지 이름을 알 수 없습니다. ROLLBACK_IMAGE_NAME=local/<project> ./rollback.sh ... 로 실행}"
 APP_PORT="$(env_value APP_PORT .env.app)";         APP_PORT="${APP_PORT:-8000}"
 PROJECT_NAME="$(env_value PROJECT_NAME .env.app)"; PROJECT_NAME="${PROJECT_NAME:-myapp}"
 
@@ -1049,6 +1412,12 @@ restore_stream() {
   echo 'RESET ROLE;'
 }
 
+# Pull 배포기가 곧바로 main 을 다시 배포하지 않도록 자동 배포를 먼저 일시정지
+if [[ -x ./deployer.sh ]]; then
+  echo "$(date -Is) rollback.sh 로 ${TAG:0:7} 롤백 (재개: ./deployer.sh resume)" > .deploy-paused
+  log "자동 배포 일시정지됨. 문제를 고친 커밋이 main 에 올라가면 ./deployer.sh resume"
+fi
+
 acquire_lock
 ENV_FILE=.image.env.rollback
 trap 'rm -f "$ENV_FILE"' EXIT
@@ -1056,8 +1425,13 @@ write_image_env "$ENV_FILE" "$IMAGE_NAME_VAL" "$TAG"
 assert_image "$ENV_FILE" "$IMAGE_NAME_VAL:$TAG"
 
 if ! docker image inspect "$IMAGE_NAME_VAL:$TAG" >/dev/null 2>&1; then
-  log "로컬에 이미지가 없어 pull 합니다 (서버에 read:packages PAT 로그인 필요)"
-  compose "$ENV_FILE" pull app
+  if [[ "$IMAGE_NAME_VAL" == local/* && -x ./deployer.sh ]]; then
+    log "로컬에 이미지가 없어 해당 커밋을 다시 빌드합니다"
+    ./deployer.sh build "$TAG"
+  else
+    log "로컬에 이미지가 없어 pull 합니다"
+    compose "$ENV_FILE" pull app
+  fi
 fi
 
 if [[ -n "$BACKUP" ]]; then
@@ -1341,6 +1715,8 @@ INSERT INTO items (name) VALUES ('샘플 아이템 1'), ('샘플 아이템 2'), 
       "Bash(git push -f:*)",
       "Bash(git push --force:*)",
       "Bash(git push --force-with-lease:*)",
+      "Bash(gh pr merge:*)",
+      "Bash(git push origin HEAD:refs/heads/main:*)",
       "Bash(ssh:*)",
       "Bash(scp:*)"
     ],

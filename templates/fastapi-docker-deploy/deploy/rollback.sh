@@ -14,7 +14,7 @@ LOG_TAG=rollback
 TAG="${1:?usage: rollback.sh <image_tag> [backup.sql.gz]}"
 BACKUP="${2:-}"
 IMAGE_NAME_VAL="$(env_value IMAGE_NAME .image.env)"; IMAGE_NAME_VAL="${ROLLBACK_IMAGE_NAME:-$IMAGE_NAME_VAL}"
-: "${IMAGE_NAME_VAL:?이미지 이름을 알 수 없습니다. ROLLBACK_IMAGE_NAME=ghcr.io/<owner>/<repo> ./rollback.sh ... 로 실행}"
+: "${IMAGE_NAME_VAL:?이미지 이름을 알 수 없습니다. ROLLBACK_IMAGE_NAME=local/<project> ./rollback.sh ... 로 실행}"
 APP_PORT="$(env_value APP_PORT .env.app)";         APP_PORT="${APP_PORT:-8000}"
 PROJECT_NAME="$(env_value PROJECT_NAME .env.app)"; PROJECT_NAME="${PROJECT_NAME:-myapp}"
 
@@ -29,6 +29,12 @@ restore_stream() {
   echo 'RESET ROLE;'
 }
 
+# Pull 배포기가 곧바로 main 을 다시 배포하지 않도록 자동 배포를 먼저 일시정지
+if [[ -x ./deployer.sh ]]; then
+  echo "$(date -Is) rollback.sh 로 ${TAG:0:7} 롤백 (재개: ./deployer.sh resume)" > .deploy-paused
+  log "자동 배포 일시정지됨. 문제를 고친 커밋이 main 에 올라가면 ./deployer.sh resume"
+fi
+
 acquire_lock
 ENV_FILE=.image.env.rollback
 trap 'rm -f "$ENV_FILE"' EXIT
@@ -36,8 +42,13 @@ write_image_env "$ENV_FILE" "$IMAGE_NAME_VAL" "$TAG"
 assert_image "$ENV_FILE" "$IMAGE_NAME_VAL:$TAG"
 
 if ! docker image inspect "$IMAGE_NAME_VAL:$TAG" >/dev/null 2>&1; then
-  log "로컬에 이미지가 없어 pull 합니다 (서버에 read:packages PAT 로그인 필요)"
-  compose "$ENV_FILE" pull app
+  if [[ "$IMAGE_NAME_VAL" == local/* && -x ./deployer.sh ]]; then
+    log "로컬에 이미지가 없어 해당 커밋을 다시 빌드합니다"
+    ./deployer.sh build "$TAG"
+  else
+    log "로컬에 이미지가 없어 pull 합니다"
+    compose "$ENV_FILE" pull app
+  fi
 fi
 
 if [[ -n "$BACKUP" ]]; then

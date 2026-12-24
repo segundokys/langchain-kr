@@ -1,0 +1,12 @@
+# /etc/systemd/system/myapp-deployer.timer
+# 활성화: sudo systemctl daemon-reload && sudo systemctl enable --now myapp-deployer.timer
+# 로그:   journalctl -u myapp-deployer -f
+[Unit]
+Description=Check main for new commits every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=60s
+
+[Install]
+WantedBy=timers.target

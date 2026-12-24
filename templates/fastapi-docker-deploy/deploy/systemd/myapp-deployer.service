@@ -1,0 +1,12 @@
+# /etc/systemd/system/myapp-deployer.service  (경로·계정·이름은 프로젝트에 맞게)
+[Unit]
+Description=myapp pull deployer (main → build → deploy)
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=deploy
+WorkingDirectory=/srv/myapp
+ExecStart=/srv/myapp/deployer.sh run
+TimeoutStartSec=30min
