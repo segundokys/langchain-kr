@@ -67,6 +67,8 @@
 
 **추가된 것:** `templates/new-project.sh`. 폰에서 새 프로젝트를 만들 때 쓰는 스크립트입니다(3-7).
 
+**정리된 것:** CI 실행 환경 비교(GitHub 기본 러너, 자체 러너, GitLab·Gitea)를 8-4에 추가했습니다.
+
 ### 0-B. v1.1
 
 > v1.1의 SSH/GHCR Push 배포 관련 항목(fingerprint, 임시 DOCKER_CONFIG, Environment)은 v1.2에서 Pull 배포로 대체되었습니다. 나머지(DB 계정 분리, 복원, 잠금, 테스트 DB 등)는 그대로 유효합니다.
@@ -503,7 +505,43 @@ journalctl -u myapp-deployer -f
 - **Tailscale ACL:** 미니 PC(Claude)에서 운영 서버 SSH로 접속할 수 없게 막아 두세요. 그래야 manual 승인을 Claude가 대신할 수 없습니다.
 - 플랜을 Pro 이상으로 올리면 branch protection을 쓸 수 있습니다. 다만 Claude가 본인 계정 토큰을 쓰면 PR을 직접 머지할 수도 있으므로, manual 승인 관문은 그대로 유용합니다.
 
-### 8-4. 리버스 프록시 예시 (Caddy)
+### 8-4. CI 실행 환경 선택 (GitHub 기본 러너 / 자체 러너 / GitLab·Gitea)
+
+**결론: GitHub.com + GitHub 기본 러너(`ubuntu-latest`)로 시작하세요.** 자체 러너는 꼭 필요한 이유가 생겼을 때만 추가합니다.
+
+| 구분 | GitHub.com Free + 기본 러너 (현재 구성) | GitHub.com Free + 자체 러너 | GitLab Self-Managed Free | Gitea / Forgejo + 자체 러너 |
+|---|---|---|---|---|
+| 서버 설치 | 불필요 | 러너만 설치 | GitLab 서버 + Runner 직접 운영 | Gitea 서버 + act_runner 직접 운영 |
+| CI 실행 시간 | 비공개 저장소 월 2,000분 | 분 단위 차감 없음* | 내 서버 자원 한도 | 내 서버 자원 한도 |
+| 사용자 수 | 제한 없음 | 제한 없음 | 제한 없음 | 제한 없음 |
+| 주요 제약 | 비공개 저장소에서 Environment·branch protection 불가 (Pro 이상 필요) | 위와 같음. job 최대 5일, 대기열 24시간 | 승인 규칙, Merge Train 등 고급 기능은 유료. RAM 4~8GB 이상 | Actions 문법은 대부분 호환. 배포 승인(environment 보호) 없음 |
+| 운영 부담 | 없음 | 러너 관리 | 높음 (백업, 업그레이드, 외부 접속) | 중간 |
+
+\* GitHub는 2025년 12월 비공개 저장소 자체 러너에 분당 $0.002를 부과한다고 발표했다가 연기했습니다. 철회가 아니라 연기이므로, 도입 전에 GitHub 결제 문서에서 현재 상태를 확인하세요.
+
+**사용량 추정 (이 템플릿 기준, 추정치)**
+- PR 1건당 테스트 약 2분
+- main push 1건당 테스트와 이미지 smoke test 약 5분
+
+이 기준이면 월 2,000분으로 PR과 머지를 합쳐 월 200건 이상 처리할 수 있습니다. Pull 배포에서는 배포가 운영 서버에서 이루어지므로 GitHub 실행 시간을 쓰지 않습니다.
+
+**자체 러너를 붙인다면 보안 원칙을 지키세요**
+
+| 설치 위치 | 판단 | 이유 |
+|---|---|---|
+| Claude와 같은 계정의 미니 PC | ❌ | Claude 계정이 docker 그룹이면 러너의 작업 디렉터리와 컨테이너에 접근할 수 있습니다. |
+| 운영 서버 | ❌ | 개인 계정 저장소에서는 러너를 쓸 워크플로를 제한할 수 없습니다. 아무 브랜치에서나 워크플로를 고쳐 push하면 운영 서버에서 그 코드가 실행됩니다. |
+| **공개 저장소**에 연결 | ❌ | 외부인의 PR 코드가 내 장비에서 실행될 수 있습니다. |
+| 미니 PC의 별도 VM 또는 별도 장비, 일회성(`--ephemeral`) 러너, 비공개 저장소 전용 | ✅ 조건부 | test job만 옮기고, 비밀값은 여전히 두지 않습니다. |
+
+자체 러너가 정말 필요한 경우는 **사내망에 있는 개발 DB로 통합 테스트를 돌려야 할 때**입니다. 그때는 `test` job만 `runs-on: [self-hosted, intranet]`으로 옮기세요.
+
+**GitLab이나 Gitea로 옮기는 것에 대해:** 지금은 추천하지 않습니다.
+- 미니 PC에 Git 서버를 함께 두면, Claude가 docker 권한으로 Git 서버 자체를 건드릴 수 있습니다. 설치한다면 별도 장비에 두세요.
+- claude.ai/code 클라우드 세션의 GitHub 연동을 쓸 수 없습니다.
+- Gitea로 옮길 경우, 이 템플릿의 `ci.yml`은 대부분 동작하지만 `cache type=gha` 같은 빌드 캐시 설정과 `deployer.sh`의 CI 확인 API(`/actions/workflows/.../runs`)는 Gitea API에 맞게 수정해야 합니다.
+
+### 8-5. 리버스 프록시 예시 (Caddy)
 
 ```caddyfile
 myapp.example.com {
@@ -604,7 +642,7 @@ ls -lt backups/                             # db_<시각>_from-<이전>_to-<새>
 
 ### `new-project.sh (templates/ 바로 아래)`
 
-```text
+```bash
 #!/usr/bin/env bash
 # 미니 PC 에서 새 프로젝트를 한 번에 만드는 스크립트 (폰에서 Claude 에게 시켜도 되고, SSH 앱에서 직접 실행해도 됨)
 #
