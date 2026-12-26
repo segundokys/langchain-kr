@@ -27,6 +27,8 @@ make revision m="설명"
 
 ## 운영 서버 (1회 준비, /srv/myapp)
 
+`sudo ../setup-prodserver.sh --app myapp --repo owner/repo`가 아래 과정을 모두 처리합니다. 수동으로 할 때:
+
 1. `deploy/deployer.sh`, `deploy/lib.sh`, `deploy/git-askpass.sh`를 복사합니다. 나머지 파일은 첫 배포 때 커밋에서 자동으로 설치됩니다.
 2. `.deployer.env`(`GITHUB_REPO`, `DEPLOY_APPROVAL=auto|manual`)와 `.github-token`(이 저장소 하나에 Contents·Actions **읽기 전용** fine-grained PAT)을 만듭니다.
 3. `.env.db`, `.env.migrate`, `.env.app`을 작성하고 `chmod 600`. 작성 예시는 `deploy/.env.prod.example`에 있습니다.
