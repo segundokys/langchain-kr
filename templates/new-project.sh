@@ -58,14 +58,22 @@ else
   mkdir -p "$DIR"
 fi
 
+# rootless Docker 에서는 컨테이너 root(0) = 호스트의 이 계정. 다른 UID 를 쓰면 컨테이너가 만든 파일이
+# 호스트에서 subuid(예: 101000) 소유가 되어 수정할 수 없으므로 0 을 사용
+if docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q rootless; then
+  DEV_UID=0 DEV_GID=0
+else
+  DEV_UID=$(id -u) DEV_GID=$(id -g)
+fi
+
 if [[ -f "$DIR/.env.dev.example" ]]; then
   DB_USER="${NAME//-/_}_dev"
   DB_PASS="$(head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 20)"
   sed -e "s/^PROJECT_NAME=.*/PROJECT_NAME=$NAME/" \
       -e "s/^APP_PORT=.*/APP_PORT=$APP_PORT/" \
       -e "s/^DB_PORT=.*/DB_PORT=$DB_PORT/" \
-      -e "s/^DEV_UID=.*/DEV_UID=$(id -u)/" \
-      -e "s/^DEV_GID=.*/DEV_GID=$(id -g)/" \
+      -e "s/^DEV_UID=.*/DEV_UID=$DEV_UID/" \
+      -e "s/^DEV_GID=.*/DEV_GID=$DEV_GID/" \
       -e "s/myapp_dev/$DB_USER/g" \
       -e "s/dev_password_change_me/$DB_PASS/g" \
       "$DIR/.env.dev.example" > "$DIR/.env.dev"

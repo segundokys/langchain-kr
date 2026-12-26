@@ -1,0 +1,17 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(new-project:*)",
+      "Bash(tmux ls:*)",
+      "Bash(tmux has-session:*)"
+    ],
+    "ask": [
+      "Bash(tmux new-session:*)",
+      "Bash(tmux kill-session:*)"
+    ],
+    "deny": [
+      "Bash(rm -rf:*)",
+      "Bash(sudo:*)"
+    ]
+  }
+}

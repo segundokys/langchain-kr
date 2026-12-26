@@ -1,0 +1,19 @@
+# ~/.config/systemd/user/claude-launcher.service   (setup-minipc.sh 가 설치)
+# 부팅 시 tmux 세션 'launcher' 에서 ~/projects 의 Claude Remote Control 을 실행합니다.
+# Claude 가 종료되면 5초 뒤 다시 실행합니다.
+#   활성화: systemctl --user enable --now claude-launcher   (claude 로그인 후)
+#   확인:   tmux attach -t launcher   (빠져나오기: Ctrl-b d)
+[Unit]
+Description=Claude Code launcher session (tmux: launcher, ~/projects)
+After=default.target
+
+[Service]
+Type=forking
+Environment=PATH=%h/.local/bin:%h/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=-%h/.config/claude-launcher.env
+ExecStart=/usr/bin/tmux new-session -d -s launcher -c %h/projects "while true; do claude remote-control; echo 'claude 종료됨, 5초 후 재시작 (Ctrl-C 로 중단)'; sleep 5; done"
+ExecStop=/usr/bin/tmux kill-session -t launcher
+RemainAfterExit=yes
+
+[Install]
+WantedBy=default.target
